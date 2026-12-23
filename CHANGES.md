@@ -1,6 +1,102 @@
 Hollo changelog
 ===============
 
+Version 0.9.27
+--------------
+
+Released on December 22, 2026.
+
+ -  Fixed federated post deletions being rolled back when recalculating
+    counts on related posts fails.  [[GHSA-j6pq-qhgg-5p4q]]
+
+ -  Fixed a server-side request forgery (SSRF) vulnerability in remote post
+    attachment downloads.  Hollo now validates and pins the destination
+    address for the initial request and for each redirect.  If a download
+    fails, Hollo skips that attachment and continues processing the post.
+    [[GHSA-r5cc-8pc8-9529]]
+
+ -  Save incoming direct replies from the verified author and notify local
+    mentions when the parent lookup returns HTTP 401, 403, 404, or 410. Keep
+    the parent IRI for reply filters, and store named replies with a body
+    even when their title matches a poll choice.
+    Keep cached timelines consistent when a reply target changes.
+    Upgrading an existing database requires the [reply target IRI cutover].
+    [[#713], [#714]]
+
+ -  Fixed a security vulnerability in `/api/v2/search`. Search results now
+    include only posts the authenticated account can view, including cached
+    and remotely resolved results and quoted posts.
+    [[GHSA-4h9w-hgj4-5q5q]]
+
+ -  Fixed a security vulnerability in the status source API.  Source text
+    and content warnings now follow the same visibility rules as status
+    retrieval.  [[GHSA-4c2p-ggpg-c87w]]
+
+ -  Upgraded Fedify to [2.2.22] to fix a security vulnerability in RFC 9421
+    HTTP Message Signatures.  Fedify now rejects signatures that cover too
+    little of the request and declines `Accept-Signature` challenges that
+    ask for insufficient coverage.
+    [[GHSA-hf54-gfqq-c65c]]
+
+[GHSA-j6pq-qhgg-5p4q]: https://github.com/fedify-dev/hollo/security/advisories/GHSA-j6pq-qhgg-5p4q
+[GHSA-r5cc-8pc8-9529]: https://github.com/fedify-dev/hollo/security/advisories/GHSA-r5cc-8pc8-9529
+[reply target IRI cutover]: DEPLOYMENT.md#reply-target-iri-cutover
+[GHSA-4h9w-hgj4-5q5q]: https://github.com/fedify-dev/hollo/security/advisories/GHSA-4h9w-hgj4-5q5q
+[GHSA-4c2p-ggpg-c87w]: https://github.com/fedify-dev/hollo/security/advisories/GHSA-4c2p-ggpg-c87w
+[2.2.22]: https://github.com/fedify-dev/fedify/releases/tag/2.2.22
+[GHSA-hf54-gfqq-c65c]: https://github.com/fedify-dev/fedify/security/advisories/GHSA-hf54-gfqq-c65c
+[#713]: https://github.com/fedify-dev/hollo/issues/713
+[#714]: https://github.com/fedify-dev/hollo/pull/714
+
+
+Version 0.9.26
+--------------
+
+Released on November 18, 2026.
+
+ -  Fixed Unicode emoji reactions rejecting valid sequences such as `❤️`
+    and `🏳️‍🌈`, while accepting multiple emoji or digits as one reaction.
+    Bare forms such as `❤` are now normalized to `❤️` when adding and
+    removing reactions, including federated reactions.  Previously stored
+    reaction values remain removable even if they fail the new validation.
+    [[#699], [#700]]
+
+ -  Fixed stored cross-site scripting in web post rendering: remote post
+    bodies and author display names are now sanitized or escaped, including
+    replies, shared posts, and quoted posts already stored in the database.
+    Custom emoji image URLs are also escaped to prevent HTML attribute
+    injection.  [[GHSA-534j-mgxh-5pj3]]
+
+ -  Fixed a security vulnerability where preview-card fetching for remote
+    posts could access private-network addresses, including through redirects.
+    Preview responses are now limited to 1 MiB after decompression.
+    [[GHSA-wh53-vmw6-c48j]]
+
+ -  Upgraded Fedify to [2.2.21], which includes four security fixes:
+
+     -  WebFinger lookups now time out after 10 seconds, and actor handle
+        resolution checks at most 100 candidates within a single 10-second
+        deadline.  [[GHSA-9pmv-w936-hj3f]]
+     -  Outgoing activity delivery attempts now time out after 30 seconds,
+        including redirects and HTTP signature retries.  Timed-out attempts
+        follow the configured retry schedule.  [[GHSA-fq5h-gjhp-g75x]]
+     -  NodeInfo lookups now time out after 10 seconds by default and stop
+        following redirect loops.  On Node.js, at most two system DNS
+        lookups for NodeInfo can run at once.  [[GHSA-64hq-2hgr-q4pm]]
+     -  Origin checks now also apply to embedded JSON-LD objects whose
+        parent has no `id`.  [[GHSA-r388-57j3-5fgp]]
+
+[GHSA-534j-mgxh-5pj3]: https://github.com/fedify-dev/hollo/security/advisories/GHSA-534j-mgxh-5pj3
+[GHSA-wh53-vmw6-c48j]: https://github.com/fedify-dev/hollo/security/advisories/GHSA-wh53-vmw6-c48j
+[2.2.21]: https://github.com/fedify-dev/fedify/releases/tag/2.2.21
+[GHSA-9pmv-w936-hj3f]: https://github.com/fedify-dev/fedify/security/advisories/GHSA-9pmv-w936-hj3f
+[GHSA-fq5h-gjhp-g75x]: https://github.com/fedify-dev/fedify/security/advisories/GHSA-fq5h-gjhp-g75x
+[GHSA-64hq-2hgr-q4pm]: https://github.com/fedify-dev/fedify/security/advisories/GHSA-64hq-2hgr-q4pm
+[GHSA-r388-57j3-5fgp]: https://github.com/fedify-dev/fedify/security/advisories/GHSA-r388-57j3-5fgp
+[#699]: https://github.com/fedify-dev/hollo/issues/699
+[#700]: https://github.com/fedify-dev/hollo/pull/700
+
+
 Version 0.9.25
 --------------
 

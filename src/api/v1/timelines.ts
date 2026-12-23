@@ -6,9 +6,11 @@ import {
   eq,
   gt,
   inArray,
+  isNotNull,
   isNull,
   lt,
   lte,
+  ne,
   notInArray,
   notExists,
   or,
@@ -32,6 +34,7 @@ import {
   withAccountOwner,
   type AccountOwnerVariables,
 } from "../../oauth/middleware";
+import { isTopLevelPost } from "../../post-replies";
 import {
   accountOwners,
   blocks,
@@ -45,6 +48,7 @@ import {
 } from "../../schema";
 import { isUuid, uuid, type Uuid } from "../../uuid";
 import {
+  buildPostVisibilityConditions,
   getApprovedFollowingAccountIds,
   postAccountIdInArray,
 } from "../visibility";
@@ -384,6 +388,23 @@ app.get(
   },
 );
 
+function mentionsTimelineOwner(ownerId: Uuid, table = posts) {
+  return inArray(
+    table.id,
+    db
+      .select({ id: mentions.postId })
+      .from(mentions)
+      .where(eq(mentions.accountId, ownerId)),
+  );
+}
+
+function eligibleUnlinkedReply(ownerId: Uuid, table = posts) {
+  return or(
+    eq(table.accountId, ownerId),
+    and(ne(table.visibility, "private"), mentionsTimelineOwner(ownerId, table)),
+  );
+}
+
 app.get(
   "/home",
   cancelReadOnlyQueries,
@@ -397,6 +418,10 @@ app.get(
     const timeline = await readTimelineSnapshot(async (database) => {
       let timelineIds: { id: Uuid }[];
       if (TIMELINE_INBOXES) {
+        const followingAccountIds = await getApprovedFollowingAccountIds(
+          owner.id,
+          database,
+        );
         timelineIds = await database
           .select({ id: posts.id })
           .from(timelinePosts)
@@ -412,6 +437,15 @@ app.get(
                 : gt(timelinePosts.postId, lowerBound),
               ...getTimelinePostFilterConditions(owner.id),
               buildListMemberFilterCondition(owner.id),
+              buildPostVisibilityConditions({
+                viewerAccountId: owner.id,
+                followingAccountIds,
+              }),
+              or(
+                isNull(posts.inReplyToIri),
+                isNotNull(posts.replyTargetId),
+                eligibleUnlinkedReply(owner.id),
+              ),
             ),
           )
           .orderBy(
@@ -455,13 +489,7 @@ app.get(
                   ),
                   and(
                     ne(posts.visibility, "private"),
-                    inArray(
-                      posts.id,
-                      db
-                        .select({ id: mentions.postId })
-                        .from(mentions)
-                        .where(eq(mentions.accountId, owner.id)),
-                    ),
+                    mentionsTimelineOwner(owner.id, posts),
                   ),
                   owner.followedTags.length < 1
                     ? undefined
@@ -474,7 +502,11 @@ app.get(
                       ),
                 ),
                 or(
-                  isNull(posts.replyTargetId),
+                  isTopLevelPost(posts),
+                  and(
+                    isNull(posts.replyTargetId),
+                    eligibleUnlinkedReply(owner.id, posts),
+                  ),
                   inArray(
                     posts.replyTargetId,
                     db
@@ -575,6 +607,10 @@ app.get(
     const timeline = await readTimelineSnapshot(async (database) => {
       let timelineIds: { id: Uuid }[];
       if (TIMELINE_INBOXES) {
+        const followingAccountIds = await getApprovedFollowingAccountIds(
+          owner.id,
+          database,
+        );
         timelineIds = await database
           .select({ id: posts.id })
           .from(listPosts)
@@ -587,6 +623,11 @@ app.get(
                 : lt(listPosts.postId, query.max_id),
               lowerBound == null ? undefined : gt(listPosts.postId, lowerBound),
               ...getTimelinePostFilterConditions(owner.id),
+              buildPostVisibilityConditions({
+                viewerAccountId: owner.id,
+                followingAccountIds,
+              }),
+              or(isNull(posts.inReplyToIri), isNotNull(posts.replyTargetId)),
             ),
           )
           .orderBy(useMinId ? asc(listPosts.postId) : desc(listPosts.postId))
@@ -625,7 +666,7 @@ app.get(
                     .where(eq(listMembers.listId, list.id)),
                 ),
                 or(
-                  isNull(posts.replyTargetId),
+                  isTopLevelPost(posts),
                   list.repliesPolicy === "none"
                     ? undefined
                     : inArray(

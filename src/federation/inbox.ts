@@ -29,6 +29,7 @@ import { getLogger } from "@logtape/logtape";
 import { and, eq, inArray, sql } from "drizzle-orm";
 
 import { db } from "../db";
+import { normalizeUnicodeEmoji } from "../emoji";
 import {
   createEmojiReactionNotification,
   createFavouriteNotification,
@@ -66,6 +67,7 @@ import {
 } from "./account";
 import {
   type ASPost,
+  getNonBlankPostContent,
   getRecipients,
   isPost,
   persistPollVote,
@@ -872,20 +874,42 @@ export async function onUnblocked(
     );
 }
 
-export async function onPostCreated(
+export async function onCreated(
   ctx: InboxContext<void>,
   create: Create,
 ): Promise<void> {
   const object = await create.getObject();
-  if (!isPost(object)) return;
+  if (
+    object instanceof Note &&
+    object.replyTargetId != null &&
+    object.attributionId != null &&
+    object.name != null &&
+    getNonBlankPostContent(object) == null
+  ) {
+    await onVoted(ctx, object);
+  } else if (isPost(object)) {
+    await onPostCreated(ctx, create, object);
+  } else {
+    inboxLogger.debug("Unsupported object on Create: {object}", { object });
+  }
+}
+
+async function onPostCreated(
+  ctx: InboxContext<void>,
+  create: Create,
+  object: ASPost,
+): Promise<void> {
   // Avoid wrapping persistPost() in an explicit transaction.
   // It may fetch remote ActivityPub objects, preview cards, and media files.
-  const post = await persistPost(
-    db,
-    object,
-    ctx.origin,
-    getPersistOptions(ctx),
-  );
+  const post = await persistPost(db, object, ctx.origin, {
+    ...getPersistOptions(ctx),
+    documentLoader: ctx.documentLoader,
+    replyTargetFailure:
+      create.actorId != null &&
+      create.actorId.href === object.attributionId?.href
+        ? "direct-inbox"
+        : undefined,
+  });
   if (post?.replyTargetId != null) {
     await updatePostStats(db, { id: post.replyTargetId });
   }
@@ -1066,13 +1090,15 @@ export async function onPostUpdated(
     return;
   }
 
-  // Persist the updated post; null means the post was rejected (e.g. future timestamp)
-  const updatedPost = await persistPost(
-    db,
-    object,
-    ctx.origin,
-    getPersistOptions(ctx),
-  );
+  // A rejected update must not create notifications.
+  const updatedPost = await persistPost(db, object, ctx.origin, {
+    ...getPersistOptions(ctx),
+    documentLoader: ctx.documentLoader,
+    replyTargetFailure:
+      existingPost != null && updateActorId.href === attributionId.href
+        ? "direct-inbox"
+        : undefined,
+  });
   if (updatedPost == null) return;
 
   // Create quoted_update notifications for users who quoted this post
@@ -1149,7 +1175,7 @@ export async function onPostDeleted(
   const actorId = del.actorId;
   const objectId = del.objectId;
   if (actorId == null || objectId == null) return;
-  await db.transaction(async (tx) => {
+  const deletedPost = await db.transaction(async (tx) => {
     const existingPost = await tx.query.posts.findFirst({
       where: { iri: { eq: objectId.href } },
       with: { account: true },
@@ -1180,23 +1206,38 @@ export async function onPostDeleted(
     if (editIds.length > 0) {
       await tx.delete(posts).where(inArray(posts.id, editIds));
     }
-    const deletedPosts = await tx
+    const [deleted] = await tx
       .delete(posts)
       .where(eq(posts.id, existingPost.id))
-      .returning();
-    if (deletedPosts.length > 0) {
-      const deletedPost = deletedPosts[0];
-      if (deletedPost.replyTargetId != null) {
-        await updatePostStats(tx, { id: deletedPost.replyTargetId });
-      }
-      if (deletedPost.sharingId != null) {
-        await updatePostStats(tx, { id: deletedPost.sharingId });
-      }
-      if (deletedPost.quoteTargetId != null) {
-        await updatePostStats(tx, { id: deletedPost.quoteTargetId });
-      }
-    }
+      .returning({
+        replyTargetId: posts.replyTargetId,
+        sharingId: posts.sharingId,
+        quoteTargetId: posts.quoteTargetId,
+      });
+    return deleted;
   });
+  if (deletedPost == null) return;
+
+  // Commit the deletion before refreshing derived counters.
+  const relatedIds = new Set([
+    deletedPost.replyTargetId,
+    deletedPost.sharingId,
+    deletedPost.quoteTargetId,
+  ]);
+  for (const id of relatedIds) {
+    if (id == null) continue;
+    try {
+      await updatePostStats(db, { id });
+    } catch (error) {
+      inboxLogger.error(
+        "Failed to refresh counters for post {postId}: {error}",
+        {
+          postId: id,
+          error,
+        },
+      );
+    }
+  }
 }
 
 export async function onPostShared(
@@ -1468,10 +1509,14 @@ export async function onEmojiReactionAdded(
   react: EmojiReact | Like,
 ): Promise<void> {
   if (react.content == null || react.objectId == null) return;
+  const content = react.content.toString().trim();
+  const emoji =
+    content.startsWith(":") && content.endsWith(":")
+      ? content
+      : normalizeUnicodeEmoji(content);
+  if (emoji == null || emoji === "") return;
   const target = await resolveReactionTarget(ctx, react.objectId);
   if (target == null) return;
-  const emoji = react.content.toString().trim();
-  if (emoji === "") return;
   const actor = await react.getActor();
   if (actor == null) return;
   const account = await persistAccount(
@@ -1552,6 +1597,12 @@ export async function onEmojiReactionRemoved(
   ) {
     return;
   }
+  const content = object.content.toString().trim();
+  const emoji =
+    content.startsWith(":") && content.endsWith(":")
+      ? content
+      : normalizeUnicodeEmoji(content);
+  if (content === "") return;
   const actor = await undo.getActor();
   if (actor == null) return;
   const account = await persistAccount(
@@ -1563,15 +1614,23 @@ export async function onEmojiReactionRemoved(
   if (account == null) return;
   const target = await resolveReactionTarget(ctx, object.objectId);
   if (target == null) return;
-  await db
-    .delete(reactions)
-    .where(
-      and(
-        eq(reactions.postId, target.post.id),
-        eq(reactions.accountId, account.id),
-        eq(reactions.emoji, object.content.toString().trim()),
-      ),
-    );
+  const deleteReaction = (emojiCode: string) =>
+    db
+      .delete(reactions)
+      .where(
+        and(
+          eq(reactions.postId, target.post.id),
+          eq(reactions.accountId, account.id),
+          eq(reactions.emoji, emojiCode),
+        ),
+      )
+      .returning({ emoji: reactions.emoji });
+  // Undo must also remove raw content accepted before Unicode validation.
+  const deleted = await deleteReaction(emoji ?? content);
+  if (emoji == null && deleted.length < 1) return;
+  if (deleted.length < 1 && emoji !== content) {
+    await deleteReaction(content);
+  }
   if (target.localRecipientHandle != null) {
     await ctx.forwardActivity(
       { username: target.localRecipientHandle },
@@ -1588,19 +1647,7 @@ export async function onEmojiReactionRemoved(
   }
 }
 
-export async function onVoted(
-  ctx: InboxContext<void>,
-  create: Create,
-): Promise<void> {
-  const object = await create.getObject();
-  if (
-    !(object instanceof Note) ||
-    object.replyTargetId == null ||
-    object.attributionId == null ||
-    object.name == null
-  ) {
-    return;
-  }
+async function onVoted(ctx: InboxContext<void>, object: Note): Promise<void> {
   const vote = await db.transaction((tx) =>
     persistPollVote(tx, object, ctx.origin, getPersistOptions(ctx)),
   );
